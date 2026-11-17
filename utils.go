@@ -14,7 +14,6 @@ import (
 var pLogger *ProxyLogger
 var logErrorCount atomic.Int32
 
-// csvEscape защищает от CSV-инъекций и экранирует кавычки
 func csvEscape(s string) string {
 	if len(s) > 0 && (s[0] == '=' || s[0] == '+' || s[0] == '-' || s[0] == '@') {
 		s = "'" + s
@@ -31,6 +30,9 @@ type ProxyLogger struct {
 }
 
 func InitLogger() {
+	// ✅ Создаем папку logs, если её не существует
+	os.MkdirAll("logs", 0755)
+
 	pLogger = &ProxyLogger{
 		maxLines: 5000,
 	}
@@ -47,7 +49,9 @@ func (l *ProxyLogger) rotate() {
 	}
 
 	ts := time.Now().Format("2006-01-02_15-04-05")
-	l.fileName = fmt.Sprintf("proxy_%s.csv", ts)
+	// ✅ Сохраняем файл внутри папки logs/
+	l.fileName = fmt.Sprintf("logs/proxy_%s.csv", ts)
+
 	f, err := os.OpenFile(l.fileName, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		if logErrorCount.Load() == 0 {
@@ -73,7 +77,6 @@ func (l *ProxyLogger) Log(clientIP, hostname, resource, result string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// Пытаемся восстановить файл, если он закрылся из-за ошибки
 	if l.file == nil {
 		l.rotate()
 		if l.file == nil {

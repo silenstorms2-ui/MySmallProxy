@@ -20,6 +20,7 @@ const (
 	READ_TIMEOUT       = 10 * time.Second
 	DIAL_TIMEOUT       = 10 * time.Second
 	HEADER_READ_LIMIT  = 16384
+	MAX_CONTENT_LENGTH = 50 * 1024 * 1024 // 50 Мегабайт
 )
 
 // timeoutConn без мьютекса для максимальной производительности при 1000+ соединениях
@@ -223,7 +224,7 @@ func handleTunnel(tcClient *timeoutConn, reader *bufio.Reader, targetHost string
 func sanitizeHeader(line string) string {
 	var result strings.Builder
 	for _, c := range line {
-		if c >= 32 && c <= 126 { // Только печатные ASCII символы
+		if c >= 32 && c <= 126 {
 			result.WriteRune(c)
 		}
 	}
@@ -234,7 +235,7 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 	var headers []string
 	headerSize := 0
 
-	// ✅ ИСПРАВЛЕННЫЙ ЦИКЛ: сначала читаем, потом санитизируем
+	// 1. Читаем заголовки запроса с лимитом размера (защита от атак огромными заголовками)
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
@@ -242,16 +243,18 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 		headerSize += len(line)
 		if headerSize > HEADER_READ_LIMIT {
-			return // Защита от переполнения памяти огромными заголовками
+			log.Printf("⛔ [HTTP] Превышен лимит размера заголовков от %s", resource)
+			return
 		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
-			break
+			break // Пустая строка — конец заголовков
 		}
 		// ВАЛИДАЦИЯ: санитизация заголовка перед сохранением
 		headers = append(headers, sanitizeHeader(line))
 	}
 
+	// 2. Извлекаем хост и порт из ресурса
 	host := extractDomain(resource)
 	port := "80"
 	if strings.Contains(resource, ":") && !strings.HasPrefix(resource, "http") {
@@ -262,6 +265,7 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 	}
 
+	// 3. Соединяемся с целевым сервером
 	targetConn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), DIAL_TIMEOUT)
 	if err != nil {
 		log.Printf("❌ [HTTP] Не удалось соединиться с %s: %v", host, err)
@@ -270,6 +274,7 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 	defer targetConn.Close()
 	tcTarget := newTimeoutConn(targetConn, CONNECTION_TIMEOUT)
 
+	// 4. Извлекаем путь из URL (заменяем полный URL на относительный путь)
 	path := "/"
 	if idx := strings.Index(resource, "://"); idx != -1 {
 		rest := resource[idx+3:]
@@ -278,16 +283,18 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 	}
 
+	// 5. Определяем HTTP-метод (GET, POST и т.д.)
 	methodParts := strings.Fields(requestLine)
 	method := "GET"
 	if len(methodParts) > 0 {
 		method = methodParts[0]
 	}
 
-	// Формируем запрос к целевому серверу
+	// 6. Формируем запрос для целевого сервера
 	serverRequest := fmt.Sprintf("%s %s HTTP/1.1\r\n", method, path)
-	serverRequest += "Connection: close\r\n"
+	serverRequest += "Connection: close\r\n" // Принудительно закрываем соединение после ответа
 
+	// 7. Пересылаем заголовки (кроме proxy-connection и connection)
 	for _, h := range headers {
 		hLower := strings.ToLower(h)
 		if strings.HasPrefix(hLower, "proxy-connection") || strings.HasPrefix(hLower, "connection") {
@@ -295,12 +302,14 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 		serverRequest += h + "\r\n"
 	}
-	serverRequest += "\r\n"
+	serverRequest += "\r\n" // Пустая строка — конец заголовков
 
+	// 8. Отправляем запрос серверу
 	if _, err := tcTarget.Write([]byte(serverRequest)); err != nil {
 		return
 	}
 
+	// 9. Извлекаем Content-Length из заголовков
 	contentLength := 0
 	for _, h := range headers {
 		if strings.HasPrefix(strings.ToLower(h), "content-length:") {
@@ -311,6 +320,16 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 	}
 
+	// 10. ✅ ЗАЩИТА: Проверяем, не пытается ли клиент выделить слишком много памяти
+	if contentLength > MAX_CONTENT_LENGTH {
+		log.Printf("⛔ [HTTP] Превышен лимит размера тела запроса: %d байт", contentLength)
+		body := "<html><body><h1>413 Payload Too Large</h1><p>Размер запроса превышает допустимый лимит.</p></body></html>"
+		response := fmt.Sprintf("HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
+		tcClient.Write([]byte(response))
+		return
+	}
+
+	// 11. Пересылаем тело запроса (если есть)
 	if contentLength > 0 {
 		buf := make([]byte, contentLength)
 		if _, err := io.ReadFull(reader, buf); err == nil {
@@ -318,6 +337,7 @@ func handleHTTPProxy(tcClient *timeoutConn, reader *bufio.Reader, requestLine, r
 		}
 	}
 
+	// 12. Читаем ответ от сервера и пересылаем клиенту
 	io.Copy(tcClient, tcTarget)
 }
 

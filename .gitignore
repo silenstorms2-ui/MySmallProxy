@@ -4,6 +4,7 @@
 *.dll
 *.so
 *.dylib
+logs/
 
 # Логи и временные файлы
 proxy.log
