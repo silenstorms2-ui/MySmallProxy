@@ -80,7 +80,7 @@ go build -o myproxy.exe
 
 # 4. Запустить
 .\myproxy.exe
-
+'''
 ### Настройка 
 settings.ini
 
