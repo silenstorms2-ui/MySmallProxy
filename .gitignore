@@ -1,0 +1,22 @@
+# Исполняемые файлы Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Логи и временные файлы
+proxy.log
+proxy_*.csv
+*.log
+
+# Папка vendor (если появится)
+vendor/
+
+# Файлы IDE
+.vscode/
+.idea/
+
+# OS файлы
+Thumbs.db
+.DS_Store
